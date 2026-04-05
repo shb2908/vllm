@@ -1690,7 +1690,6 @@ def fused_experts_impl(
     if global_num_experts == -1:
         global_num_experts = E
     top_k_num = topk_ids.size(1)
-
     M = num_tokens
 
     config_dtype = _get_config_dtype_str(
@@ -1709,16 +1708,14 @@ def fused_experts_impl(
         ocp_mx_scheme=ocp_mx_scheme,
     )
 
-    get_config_func = functools.partial(
-        try_get_optimal_moe_config,
+    config = try_get_optimal_moe_config(
         w1.size(),
         w2.size(),
         top_k_num,
         config_dtype,
+        M,
         block_shape=block_shape,
     )
-
-    config = get_config_func(M)
 
     # We can reuse the memory between these because by the time we need
     # cache3, we're done with cache1
@@ -1782,48 +1779,24 @@ def fused_experts_impl(
         else:
             raise NotImplementedError(f"Unsupported ocp_mx_scheme={ocp_mx_scheme}")
 
-    qhidden_states, a1q_scale = moe_kernel_quantize_input(
+    qcurr_hidden_states, a1q_scale = moe_kernel_quantize_input(
         A=hidden_states,
         A_scale=a1_scale,
         quant_dtype=quant_dtype,
         per_act_token_quant=per_channel_quant,
         block_shape=block_shape,
-        ocp_mx_scheme=ocp_mx_scheme,
     )
 
-    # SPARSITY_FACTOR is a heuristic margin ensuring num_tokens * top_k
-    # activates only a small fraction of total experts
-    SPARSITY_FACTOR = 4
-    # block quantized code path is not implemented yet.
-    naive_block_assignment = (
-        expert_map is None
-        and num_tokens * top_k_num * SPARSITY_FACTOR <= global_num_experts
-        and not (
-            (use_int8_w8a16 or use_int4_w4a16)
-            and block_shape is not None
-            and block_shape[1] > 0
-        )
+    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+        topk_ids,
+        config["BLOCK_SIZE_M"],
+        global_num_experts,
+        expert_map,
+        ignore_invalid_experts=True,
     )
 
-    if not naive_block_assignment:
-        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids,
-            config["BLOCK_SIZE_M"],
-            global_num_experts,
-            expert_map,
-            ignore_invalid_experts=True,
-        )
-    else:
-        max_num_tokens_padded = topk_ids.numel() * config["BLOCK_SIZE_M"]
-        expert_ids = topk_ids.view(-1)
-        num_tokens_post_padded = torch.empty(
-            (1), dtype=torch.int32, device=topk_ids.device
-        )
-        num_tokens_post_padded.fill_(max_num_tokens_padded)
-        sorted_token_ids = None
-
-    dispatch_fused_moe_kernel(
-        qhidden_states,
+    invoke_fused_moe_kernel(
+        qcurr_hidden_states,
         w1,
         intermediate_cache1,
         a1q_scale,
@@ -1846,9 +1819,29 @@ def fused_experts_impl(
         B_bias=w1_bias,
     )
 
-    apply_moe_activation(
-        activation_enum, intermediate_cache2, intermediate_cache1.view(-1, N)
-    )
+    # Activation function with multiplication
+    if activation == "silu":
+        torch.ops._C.silu_and_mul(
+            intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+    elif activation == "gelu":
+        torch.ops._C.gelu_and_mul(
+            intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+    elif activation == "swigluoai":
+        # alpha = 1.702, limit = 7.0
+        torch.ops._C.swigluoai_and_mul(
+            intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+    # Activation function without multiplication
+    elif activation == SILU_NO_MUL:
+        intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
+    elif activation == GELU_NO_MUL:
+        intermediate_cache2 = F.gelu(intermediate_cache1.view(-1, N))
+    elif activation == RELU2_NO_MUL:
+        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+    else:
+        raise ValueError(f"Unsupported FusedMoe activation: {activation}.")
 
     qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
         A=intermediate_cache2,
@@ -1856,13 +1849,12 @@ def fused_experts_impl(
         quant_dtype=quant_dtype,
         per_act_token_quant=per_channel_quant,
         block_shape=block_shape,
-        ocp_mx_scheme=ocp_mx_scheme,
     )
 
     if expert_map is not None:
         intermediate_cache3.zero_()
 
-    dispatch_fused_moe_kernel(
+    invoke_fused_moe_kernel(
         qintermediate_cache2,
         w2,
         intermediate_cache3,

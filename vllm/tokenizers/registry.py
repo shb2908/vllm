@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import json
 import huggingface_hub
 from typing_extensions import TypeVar, assert_never
 
@@ -82,6 +83,49 @@ TokenizerRegistry = _TokenizerRegistry(
 )
 
 
+def _maybe_resolve_peft_adapter_tokenizer_name(
+    tokenizer_name: str | Path,
+) -> str | Path:
+    """If `tokenizer_name` points at a PEFT/LoRA adapter dir, use its base model.
+
+    Many adapter repos (and local adapter snapshots) contain an `adapter_config.json`
+    but do not reliably carry a usable tokenizer. In those cases, we prefer loading
+    the tokenizer from `base_model_name_or_path`.
+    """
+    if not isinstance(tokenizer_name, Path):
+        # Fast path: avoid filesystem checks for remote repo ids.
+        path = Path(tokenizer_name)
+    else:
+        path = tokenizer_name
+
+    if not path.exists() or not path.is_dir():
+        return tokenizer_name
+
+    adapter_config_path = path / "adapter_config.json"
+    if not adapter_config_path.is_file():
+        return tokenizer_name
+
+    try:
+        with adapter_config_path.open() as f:
+            adapter_config = json.load(f)
+    except Exception:
+        # If the adapter config is unreadable for any reason, fall back to
+        # the user-provided tokenizer path.
+        return tokenizer_name
+
+    base_model_name_or_path = adapter_config.get("base_model_name_or_path")
+    if isinstance(base_model_name_or_path, str) and base_model_name_or_path:
+        logger.info_once(
+            "Tokenizer path %s looks like a LoRA adapter; using base model %s "
+            "for tokenizer loading.",
+            str(path),
+            base_model_name_or_path,
+        )
+        return base_model_name_or_path
+
+    return tokenizer_name
+
+
 def resolve_tokenizer_args(
     tokenizer_name: str | Path,
     *args,
@@ -91,6 +135,8 @@ def resolve_tokenizer_args(
 ):
     revision: str | None = kwargs.get("revision")
     download_dir: str | None = kwargs.get("download_dir")
+
+    tokenizer_name = _maybe_resolve_peft_adapter_tokenizer_name(tokenizer_name)
 
     if envs.VLLM_USE_MODELSCOPE:
         # download model from ModelScope hub,
